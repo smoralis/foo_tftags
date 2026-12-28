@@ -52,7 +52,7 @@
 #pragma comment(lib, "Comdlg32.lib")
 #pragma comment(lib, "Shell32.lib")
 
-DECLARE_COMPONENT_VERSION("TF Tags", "0.1.3",
+DECLARE_COMPONENT_VERSION("TF Tags", "0.1.4",
     "Publishes long titleformat scripts as global tag fields (%tf_<name>%).");
 VALIDATE_COMPONENT_FILENAME("foo_tftags.dll");
 
@@ -477,8 +477,8 @@ namespace {
     play_callback_static_factory_t<dynamic_metadata_callback> g_dynamic_metadata_callback;
 
     // Live stream metadata (ICY etc.) of the playing track, if it has any. Only %field% and
-    // $meta(field[, n]), $meta_sep() and $meta_num() are overlaid; %isplaying% and everything
-    // else is left to foobar2000.
+    // $meta(field[, n]), $meta_sep() and $meta_num() are overlaid; everything else is left to
+    // foobar2000.
     bool dynamicOverlayFor(metadb_handle* handle, MetaList& out) {
         DynamicMetadata& d = dynamicMetadata();
         std::lock_guard<std::mutex> lock(d.m);
@@ -493,12 +493,13 @@ namespace {
     // Hook used while a slot's script is formatted. It answers %field%, $meta(field[, n]),
     // $meta_sep() and $meta_num() from (1) the live stream metadata of the playing track and
     // (2) when the slot has a replacement table, the real values of the table's multi-value
-    // fields (ARTIST, GENRE, ... by default), replacing every value on its own. Everything else is
-    // left to foobar2000.
+    // fields (ARTIST, GENRE, ... by default), replacing every value on its own. It also defines
+    // %isplaying% (1 when the track being evaluated is the playing track, which a plain
+    // format_title call does not know). Everything else is left to foobar2000.
     class slot_hook : public titleformat_hook {
     public:
-        slot_hook(MetaList overlay, metadb_info_container::ptr info, const std::string& table) :
-            m_items(std::move(overlay)), m_info(std::move(info)), m_table(table) {
+        slot_hook(MetaList overlay, metadb_info_container::ptr info, const std::string& table, bool playing) :
+            m_items(std::move(overlay)), m_info(std::move(info)), m_table(table), m_playing(playing) {
             if (!m_table.empty())
                 for (const std::string& field : tableFields(m_table)) m_fields.insert(field);
         }
@@ -506,6 +507,16 @@ namespace {
         // %field%: all values joined with ", " like foobar2000 does for multi-value fields.
         bool process_field(titleformat_text_out* out, const char* name, t_size length,
             bool& found) override {
+            if (length == 9 && _strnicmp(name, "isplaying", 9) == 0) {
+                if (m_playing) {
+                    write(out, "1");
+                    found = true;
+                }
+                else {
+                    found = false;  // defined, but not true: behaves like an empty field in $if()
+                }
+                return true;
+            }
             MetaValues values;
             if (!valuesFor(std::string(name, length), values)) return false;
             write(out, join(values, ", ", ", "));
@@ -601,6 +612,7 @@ namespace {
         metadb_info_container::ptr m_info;
         std::string m_table;
         std::unordered_set<std::string> m_fields;
+        bool m_playing;
     };
 
     // ---------------------------------------------------------------- evaluation
@@ -1081,8 +1093,11 @@ namespace {
         const bool live = dynamicOverlayFor(h, overlay);
         metadb_info_container::ptr info;
         if (!table.empty()) h->get_info_ref(info);  // not available until the file has been scanned
-        if (live || info.is_valid()) {
-            slot_hook hook(std::move(overlay), info, table);
+        metadb_handle_ptr nowPlaying;
+        playback_control::get()->get_now_playing(nowPlaying);
+        const bool isPlaying = nowPlaying.is_valid() && nowPlaying.get_ptr() == h;
+        if (live || info.is_valid() || isPlaying) {
+            slot_hook hook(std::move(overlay), info, table, isPlaying);
             h->format_title(&hook, out, script, nullptr);
         }
         else {
